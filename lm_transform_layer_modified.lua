@@ -634,10 +634,23 @@ function AE_TransformPicker:OnMouseMoved(moho, mouseEvent)
 end
 
 --
+-- Utility: stub pivot hit test (replace with your real test)
+function AE_TransformPicker:IsPivotHit(mouseEvent)
+    -- This is a simple placeholder. In your original script you check distance to pivot handle.
+    -- Here we just return false so it won't accidentally capture clicks.
+    -- Replace this with your pivot hit test, e.g. distance to screen-projected pivot point < threshold.
+    return false
+end
 -- **************************************************
 -- Mouse Event Handlers
 -- **************************************************
 function AE_TransformPicker:OnMouseDown(moho, mouseEvent)
+    if self:IsPivotHit(mouseEvent) then
+        -- mark pivot-drag mode in your tool state if needed
+        self.draggingPivot = true
+        self:StartPivotDrag(moho, mouseEvent)
+        return true
+    end
 
 	-- Calculate unified bounds FIRST
 	self.selCount = moho.document:CountSelectedLayers()
@@ -745,6 +758,7 @@ function AE_TransformPicker:OnMouseDown(moho, mouseEvent)
 
 	-- Pivot drag
 	if (self.mode == 8) then
+		self:StartPivotDrag(moho, mouseEvent)
 		if self.selCount > 1 then
 			mouseEvent.view:Graphics():ScreenToWorld(mouseEvent.pt, self.lastVec)
 		else
@@ -1001,82 +1015,142 @@ end
 -- **************************************************
 -- Pivot Movement
 -- **************************************************
+-- Helper constructors (safe)
+local function newVec(x, y)
+    local v = LM.Vector2:new_local()
+    if x and y then v:Set(x, y) end
+    return v
+end
+
+-- START PIVOT DRAG: call this from your OnMouseDown pivot branch
+function AE_TransformPicker:StartPivotDrag(moho, mouseEvent)
+    if not self.lastVec then self.lastVec = LM.Vector2:new_local() end
+
+    local selCount = moho.document:CountSelectedLayers()
+    if selCount > 1 then
+        -- World space
+        mouseEvent.view:Graphics():ScreenToWorld(mouseEvent.pt, self.lastVec)
+    else
+        -- Single layer: store layer-local point
+        if moho.layer then
+            local m = LM.Matrix:new_local()
+            moho.layer:GetFullTransform(moho.frame, m, moho.document)
+            self.lastVec:Set(mouseEvent.view:Point2Vec(mouseEvent.pt, m))
+        else
+            mouseEvent.view:Graphics():ScreenToWorld(mouseEvent.pt, self.lastVec)
+        end
+    end
+
+    if not self.pivotWorld then self.pivotWorld = LM.Vector2:new_local(0,0) end
+    if not self._lastNonZeroWorldDelta then self._lastNonZeroWorldDelta = LM.Vector2:new_local(0,0) end
+
+    if AE_TransformPicker.debugEnabled then
+        print(string.format("StartPivotDrag lastVec=(%.3f,%.3f) pivotWorld=(%.3f,%.3f)",
+            self.lastVec.x, self.lastVec.y, self.pivotWorld.x, self.pivotWorld.y))
+    end
+end
+
 -- **************************************************
 -- Pivot Movement (fixed)
 -- **************************************************
+
 function AE_TransformPicker:OnMouseMoved_Pivot(moho, mouseEvent)
-	-- Delta-based pivot dragging to avoid coordinate-space jumps and viewport clamping.
-	-- We keep lastVec in the same space as set on OnMouseDown:
-	--   * multi-select: lastVec is world (filled by ScreenToWorld)
-	--   * single layer: lastVec is layer-local (filled by Point2Vec with layer matrix)
-	if not self.lastVec then self.lastVec = LM.Vector2:new_local() end
-	local selCount = moho.document:CountSelectedLayers()
-	
-	if selCount > 1 then
-		-- world-space drag
-		local nextWorld = LM.Vector2:new_local()
-		mouseEvent.view:Graphics():ScreenToWorld(mouseEvent.pt, nextWorld)
-		
-		-- delta in world space
-		local delta = LM.Vector2:new_local()
-		delta.x = nextWorld.x - self.lastVec.x
-		delta.y = nextWorld.y - self.lastVec.y
-		
-		if not self.pivotWorld then
-			self.pivotWorld = LM.Vector2:new_local()
-		end
-		
-		self.pivotWorld.x = self.pivotWorld.x + delta.x
-		self.pivotWorld.y = self.pivotWorld.y + delta.y
-		
-		-- update lastVec (world)
-		self.lastVec:Set(nextWorld)
-	else
-		-- single-layer: compute delta in layer-local space, then convert delta to world and add
-		if moho.layer then
-			-- get layer full transform matrix
-			local m = LM.Matrix:new_local()
-			moho.layer:GetFullTransform(moho.frame, m, moho.document)
-			
-			-- next point in layer-local coords
-			local nextLocal = LM.Vector2:new_local()
-			nextLocal:Set(mouseEvent.view:Point2Vec(mouseEvent.pt, m))
-			
-			-- delta in local space
-			local deltaLocal = LM.Vector2:new_local()
-			deltaLocal.x = nextLocal.x - self.lastVec.x
-			deltaLocal.y = nextLocal.y - self.lastVec.y
-			
-			-- convert local delta to world delta
-			local worldDelta = LM.Vector2:new_local(deltaLocal.x, deltaLocal.y)
-			m:Transform(worldDelta)
-			
-			if not self.pivotWorld then
-				self.pivotWorld = LM.Vector2:new_local()
-			end
-			
-			self.pivotWorld.x = self.pivotWorld.x + worldDelta.x
-			self.pivotWorld.y = self.pivotWorld.y + worldDelta.y
-			
-			-- update lastVec (store in layer-local space)
-			self.lastVec:Set(nextLocal)
-		else
-			-- fallback: world mapping
-			local nextWorld = LM.Vector2:new_local()
-			mouseEvent.view:Graphics():ScreenToWorld(mouseEvent.pt, nextWorld)
-			if not self.pivotWorld then self.pivotWorld = LM.Vector2:new_local() end
-			self.pivotWorld:Set(nextWorld.x, nextWorld.y)
-			self.lastVec:Set(nextWorld)
-		end
-	end
+    -- safety
+    if not self.pivotWorld then self.pivotWorld = newVec(0,0) end
+    if not self.lastVec then
+        self:StartPivotDrag(moho, mouseEvent)
+    end
+    if not self._lastNonZeroWorldDelta then self._lastNonZeroWorldDelta = newVec(0,0) end
 
-	if AE_TransformPicker.debugEnabled then
-		print(string.format("Pivot now (world): %.3f, %.3f", self.pivotWorld.x, self.pivotWorld.y))
-	end
+    local selCount = moho.document:CountSelectedLayers()
 
-	mouseEvent.view:DrawMe()
+    if selCount > 1 then
+        -- Multi-select: operate in world coords
+        local nextWorld = newVec()
+        mouseEvent.view:Graphics():ScreenToWorld(mouseEvent.pt, nextWorld)
+
+        local worldDelta = newVec(nextWorld.x - self.lastVec.x, nextWorld.y - self.lastVec.y)
+
+        -- Edge-extrapolation when OS cursor pinned (zero delta)
+        if math.abs(worldDelta.x) < 1e-9 and math.abs(worldDelta.y) < 1e-9 then
+            worldDelta:Set(self._lastNonZeroWorldDelta.x, self._lastNonZeroWorldDelta.y)
+        else
+            self._lastNonZeroWorldDelta:Set(worldDelta.x, worldDelta.y)
+        end
+
+        self.pivotWorld.x = self.pivotWorld.x + worldDelta.x
+        self.pivotWorld.y = self.pivotWorld.y + worldDelta.y
+
+        self.lastVec:Set(nextWorld) -- update in world space
+
+        if AE_TransformPicker.debugEnabled then
+            print(string.format("OnMouseMoved_Pivot MULTI worldDelta=(%.3f,%.3f) pivotWorld=(%.3f,%.3f)",
+                worldDelta.x, worldDelta.y, self.pivotWorld.x, self.pivotWorld.y))
+        end
+
+    else
+        -- Single-layer: convert layer-local -> world by transforming points then subtracting
+        if moho.layer then
+            local m = LM.Matrix:new_local()
+            moho.layer:GetFullTransform(moho.frame, m, moho.document)
+
+            local nextLocal = newVec()
+            nextLocal:Set(mouseEvent.view:Point2Vec(mouseEvent.pt, m))
+
+            -- world points for last and next (transform points, not deltas)
+            local worldLast = newVec(self.lastVec.x, self.lastVec.y)
+            local worldNext = newVec(nextLocal.x, nextLocal.y)
+            m:Transform(worldLast)
+            m:Transform(worldNext)
+
+            local worldDelta = newVec(worldNext.x - worldLast.x, worldNext.y - worldLast.y)
+
+            if math.abs(worldDelta.x) < 1e-9 and math.abs(worldDelta.y) < 1e-9 then
+                worldDelta:Set(self._lastNonZeroWorldDelta.x, self._lastNonZeroWorldDelta.y)
+            else
+                self._lastNonZeroWorldDelta:Set(worldDelta.x, worldDelta.y)
+            end
+
+            self.pivotWorld.x = self.pivotWorld.x + worldDelta.x
+            self.pivotWorld.y = self.pivotWorld.y + worldDelta.y
+
+            -- update lastVec in layer-local space
+            self.lastVec:Set(nextLocal)
+
+            if AE_TransformPicker.debugEnabled then
+                print(string.format("OnMouseMoved_Pivot SINGLE worldDelta=(%.3f,%.3f) pivotWorld=(%.3f,%.3f)",
+                    worldDelta.x, worldDelta.y, self.pivotWorld.x, self.pivotWorld.y))
+            end
+        else
+            -- fallback: world
+            local nextWorld = newVec()
+            mouseEvent.view:Graphics():ScreenToWorld(mouseEvent.pt, nextWorld)
+
+            local worldDelta = newVec(nextWorld.x - self.lastVec.x, nextWorld.y - self.lastVec.y)
+            if math.abs(worldDelta.x) < 1e-9 and math.abs(worldDelta.y) < 1e-9 then
+                worldDelta:Set(self._lastNonZeroWorldDelta.x, self._lastNonZeroWorldDelta.y)
+            else
+                self._lastNonZeroWorldDelta:Set(worldDelta.x, worldDelta.y)
+            end
+
+            self.pivotWorld.x = self.pivotWorld.x + worldDelta.x
+            self.pivotWorld.y = self.pivotWorld.y + worldDelta.y
+
+            self.lastVec:Set(nextWorld)
+
+            if AE_TransformPicker.debugEnabled then
+                print(string.format("OnMouseMoved_Pivot FALLBACK worldDelta=(%.3f,%.3f) pivotWorld=(%.3f,%.3f)",
+                    worldDelta.x, worldDelta.y, self.pivotWorld.x, self.pivotWorld.y))
+            end
+        end
+    end
+
+    -- request redraw
+    mouseEvent.view:DrawMe()
 end
 
+-- **************************************************
+-- Move
 -- **************************************************
 -- Move (T)
 -- **************************************************
@@ -1588,7 +1662,12 @@ function AE_TransformPicker:OnMouseUp(moho, mouseEvent)
 	if (not self.dragging) then
 		return
 	end
-
+	if self.draggingPivot then
+        self.draggingPivot = false
+        -- clear lastVec if you want, or keep it to continue dragging smoothly next time
+        -- self.lastVec = nil
+        return true
+    end
 	if (self.when < 0) then
 		if (self.mode == 0) then
 			if (MOHO.MohoGlobals.EditMultipleKeys) then
@@ -1734,103 +1813,56 @@ function AE_TransformPicker:OnKeyDown(moho, keyEvent)
 		end
 	
 		-- Arrow keys: nudge selection (1 px) or with Shift (10 px). Works without Ctrl.
-		if (keyEvent.keyCode == LM.GUI.KEY_UP
-		 or keyEvent.keyCode == LM.GUI.KEY_DOWN
-		 or keyEvent.keyCode == LM.GUI.KEY_LEFT
-		 or keyEvent.keyCode == LM.GUI.KEY_RIGHT) then
-	
-			local inc = 1
-			if (keyEvent.shiftKey) then inc = 10 end
-	
-			-- Prepare a fake mouse event centered in the view, then move that point
-			local m = LM.Matrix:new_local()
-			if moho.layer then moho.layer:GetFullTransform(moho.frame, m, moho.document) end
-	
-			local fakeME = {}
-			fakeME.view = keyEvent.view
-			fakeME.pt = LM.Point:new_local()
-			fakeME.pt:Set(keyEvent.view:Graphics():Width() / 2, keyEvent.view:Graphics():Height() / 2)
-			fakeME.startPt = LM.Point:new_local()
-			fakeME.startPt:Set(fakeME.pt.x, fakeME.pt.y)
-			fakeME.startVec = LM.Vector2:new_local()
-			fakeME.vec = keyEvent.view:Point2Vec(fakeME.pt, m)
-	
-			if (keyEvent.keyCode == LM.GUI.KEY_UP) then
-				fakeME.pt.y = fakeME.pt.y - inc
-			elseif (keyEvent.keyCode == LM.GUI.KEY_DOWN) then
-				fakeME.pt.y = fakeME.pt.y + inc
-			elseif (keyEvent.keyCode == LM.GUI.KEY_LEFT) then
-				fakeME.pt.x = fakeME.pt.x - inc
-			elseif (keyEvent.keyCode == LM.GUI.KEY_RIGHT) then
-				fakeME.pt.x = fakeME.pt.x + inc
-			end
-	
-			fakeME.vec = keyEvent.view:Point2Vec(fakeME.pt, m)
-	
-			-- Simulate a mouse drag (OnMouseDown -> OnMouseMoved -> OnMouseUp)
-			self:OnMouseDown(moho, fakeME)
-			self:OnMouseMoved(moho, fakeME)
-			self:OnMouseUp(moho, fakeME)
-	
-			return
-		end
-	
 
-	if (keyEvent.ctrlKey) then
-		local inc = 1
-		if (keyEvent.shiftKey) then
-			inc = 10
-		end
+ return false
+end
 
-		local m = LM.Matrix:new_local()
-		moho.layer:GetFullTransform(moho.frame, m, moho.document)
+---nudge;
+function AE_TransformPicker:NudgeSelection(moho, dx, dy)
+    if dx == 0 and dy == 0 then return end
+    local doc = moho.document
+    local sc = doc:CountSelectedLayers()
+    if sc == 0 then return end
 
-		local fakeME = {}
-		fakeME.view = keyEvent.view
-		fakeME.pt = LM.Point:new_local()
-		fakeME.pt:Set(keyEvent.view:Graphics():Width() / 2, keyEvent.view:Graphics():Height() / 2)
-		fakeME.startPt = LM.Point:new_local()
-		fakeME.startPt:Set(fakeME.pt)
-		fakeME.vec = keyEvent.view:Point2Vec(fakeME.pt, m)
-		fakeME.startVec = keyEvent.view:Point2Vec(fakeME.pt, m)
-		fakeME.shiftKey = false
-		fakeME.ctrlKey = false
-		fakeME.altKey = keyEvent.altKey
-		fakeME.penPressure = 0
+    doc:PrepUndo(true)
 
-		self.keyMovement = true
+    for i = 0, sc - 1 do
+        local layer = doc:GetSelectedLayer(i)
+        if layer then
+            local ok, err = pcall(function()
+                -- Only attempt to write translation when that channel exists
+                if layer.fTranslation and type(layer.fTranslation.SetValue) == "function" then
+                    local curX, curY = 0, 0
+                    if layer.fTranslation.value and layer.fTranslation.value.x and layer.fTranslation.value.y then
+                        curX = layer.fTranslation.value.x
+                        curY = layer.fTranslation.value.y
+                    else
+                        local okget, val = pcall(function() return layer.fTranslation:GetValue(moho.frame) end)
+                        if okget and val then
+                            curX = val.x or 0
+                            curY = val.y or 0
+                        end
+                    end
+                    layer.fTranslation:SetValue(moho.frame, curX + dx, curY + dy)
+                else
+                    if AE_TransformPicker.debugEnabled then
+                        print("NudgeSelection: skipping layer (no fTranslation): " .. tostring(layer:Name()))
+                    end
+                end
+            end)
 
-		if (keyEvent.keyCode == LM.GUI.KEY_UP) then
-			self:OnMouseDown(moho, fakeME)
-			fakeME.pt.y = fakeME.pt.y - inc
-			fakeME.vec = keyEvent.view:Point2Vec(fakeME.pt, m)
-			self:OnMouseMoved(moho, fakeME)
-			self:OnMouseUp(moho, fakeME)
-		elseif (keyEvent.keyCode == LM.GUI.KEY_DOWN) then
-			self:OnMouseDown(moho, fakeME)
-			fakeME.pt.y = fakeME.pt.y + inc
-			fakeME.vec = keyEvent.view:Point2Vec(fakeME.pt, m)
-			self:OnMouseMoved(moho, fakeME)
-			self:OnMouseUp(moho, fakeME)
-		elseif (keyEvent.keyCode == LM.GUI.KEY_LEFT) then
-			self:OnMouseDown(moho, fakeME)
-			fakeME.pt.x = fakeME.pt.x - inc
-			fakeME.vec = keyEvent.view:Point2Vec(fakeME.pt, m)
-			self:OnMouseMoved(moho, fakeME)
-			self:OnMouseUp(moho, fakeME)
-		elseif (keyEvent.keyCode == LM.GUI.KEY_RIGHT) then
-			self:OnMouseDown(moho, fakeME)
-			fakeME.pt.x = fakeME.pt.x + inc
-			fakeME.vec = keyEvent.view:Point2Vec(fakeME.pt, m)
-			self:OnMouseMoved(moho, fakeME)
-			self:OnMouseUp(moho, fakeME)
-		end
+            if not ok then
+                print("NudgeSelection: error nudging '" .. tostring(layer:Name()) .. "': " .. tostring(err))
+            end
+        end
+    end
 
-		self.keyMovement = false
-	end
+    doc:SetDirty()
+    moho:UpdateUI()
 end
 
 -- **************************************************
+
 -- Drawing
 -- **************************************************
 
